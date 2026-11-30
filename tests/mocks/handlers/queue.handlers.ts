@@ -16,7 +16,12 @@ export const queueHandlers = [
     return HttpResponse.json(buildQueueWithBuilds);
   }),
 
-  // GET /rest/api/latest/deploy/queue - Get deployment queue
+  // Bamboo 6.6.x: GET /rest/api/latest/queue/deployment
+  http.get(`${BASE_URL}/rest/api/latest/queue/deployment`, () => {
+    return HttpResponse.json(deploymentQueueWithDeployments);
+  }),
+
+  // Older client path, kept so a fallback still resolves in mocks
   http.get(`${BASE_URL}/rest/api/latest/deploy/queue`, () => {
     return HttpResponse.json(deploymentQueueWithDeployments);
   }),

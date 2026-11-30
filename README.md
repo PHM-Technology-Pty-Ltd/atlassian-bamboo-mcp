@@ -37,7 +37,8 @@ No tab-switching, no manual navigation — just ask and get instant CI/CD insigh
 
 ## Features
 
-- **26 tools** covering all major Bamboo operations
+- **28 tools** covering all major Bamboo operations
+- **Bamboo Server 6.6.x** via HTTP basic auth, including build logs and linked Jira issues
 - **Build logs** with actual content (not just URLs)
 - **Deployment logs** with full output
 - **Proxy support** for corporate environments
@@ -48,7 +49,8 @@ No tab-switching, no manual navigation — just ask and get instant CI/CD insigh
 ### Prerequisites
 
 - Node.js 22.23.4+, 24.22.1+, or 26.12.1+ (see security note below)
-- Bamboo personal access token ([how to create](#creating-a-bamboo-token))
+- Bamboo Server 6.10 or newer: a personal access token ([how to create](#creating-a-bamboo-token))
+- Bamboo Server 6.6 through 6.9, including 6.6.3: a username and password. Personal access tokens do not exist before 6.10. Use a dedicated low-privilege account that can read the projects you want an agent to see, and avoid admin rights.
 
 > **Security note:** Node.js versions before 22.23.4, 24.22.1 and 26.12.1 are affected by
 > [CVE-2026-111497](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases) ("Node2Shell"),
@@ -74,13 +76,39 @@ npm install -g bamboo-mcp-server
 
 ## Configuration
 
-The server requires these environment variables:
+The server reads these environment variables. Set them in the MCP client's config (`mcp.json` for Cursor). Do not put real passwords in the repository.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `BAMBOO_URL` | Yes | Base URL of your Bamboo server |
-| `BAMBOO_TOKEN` | Yes | Personal access token |
+| `BAMBOO_URL` | Yes | Base URL of your Bamboo server, with no trailing path |
+| `BAMBOO_USERNAME` | Basic auth | Username. Together with `BAMBOO_PASSWORD`, this selects HTTP basic auth |
+| `BAMBOO_PASSWORD` | Basic auth | Password. Never logged. Use a low-privilege, read-mostly service account |
+| `BAMBOO_TOKEN` | Token auth | Personal access token (Bamboo 6.10+). Ignored when username and password are both set |
 | `BAMBOO_PROXY` | No | Proxy URL (e.g., `http://proxy:8080`) |
+
+If username and password are both set, the server uses HTTP basic auth (the right choice for Bamboo Server 6.6.3). If only the token is set, it uses `Authorization: Bearer`. If neither pair is set, startup fails with a message that names the variables and does not include secret values.
+
+On basic auth the client adds `os_authType=basic`, sends `X-Atlassian-Token: no-check` on POST, PUT, and DELETE, and keeps session cookies in memory for that process. Cookies and credentials are not written to logs or error text.
+
+### Bamboo Server 6.6.x (basic auth)
+
+Cursor `~/.cursor/mcp.json`. Placeholders only. Point `args` at this checkout's `dist/index.js` after `npm run build`, or at a local install. Prefer a service account that can view plans and results and cannot administer Bamboo.
+
+```json
+{
+  "mcpServers": {
+    "bamboo": {
+      "command": "node",
+      "args": ["/absolute/path/to/atlassian-bamboo-mcp/dist/index.js"],
+      "env": {
+        "BAMBOO_URL": "https://bamboo.example.com",
+        "BAMBOO_USERNAME": "bamboo-reader",
+        "BAMBOO_PASSWORD": "set-a-password-here"
+      }
+    }
+  }
+}
+```
 
 ### Creating a Bamboo Token
 
@@ -271,7 +299,7 @@ services:
 | `bamboo_list_plan_branches` | List branches for a plan |
 | `bamboo_get_plan_branch` | Get branch details |
 
-### Builds (7)
+### Builds (8)
 
 | Tool | Description |
 |------|-------------|
@@ -280,8 +308,38 @@ services:
 | `bamboo_get_build_result` | Get specific build result |
 | `bamboo_get_latest_result` | Get latest build result |
 | `bamboo_list_build_results` | List build results with filters |
-| `bamboo_get_build_logs` | Get build log file URLs |
-| `bamboo_get_build_result_logs` | Get build logs with actual content |
+| `bamboo_get_build_logs` | List per-job log URLs, including the 6.6.x `build_logs` download URL |
+| `bamboo_get_build_result_logs` | Read log text job by job, with `max_log_lines` and `tail` |
+| `bamboo_get_build_issues` | Jira issues linked to a result, split into resolved and related, plus commits |
+
+## Bamboo Server 6.6.3 compatibility
+
+Checked against the published Bamboo REST indexes for 6.6.2 (build line of 6.6.3 / 60607) and 6.7.3. This VM cannot reach an on-prem 6.6.3 server, so the table is from those docs plus the client behaviour, not a live call.
+
+| Tool | On 6.6.3 |
+|------|----------|
+| `bamboo_server_info` | Works. `GET /rest/api/latest/info` |
+| `bamboo_health_check` | Works. `GET /rest/api/latest/server`. May require admin |
+| `bamboo_list_projects`, `bamboo_get_project` | Works. `GET /project` |
+| `bamboo_list_plans`, `bamboo_get_plan`, `bamboo_search_plans` | Works. `/plan` is the long-standing plan resource. The 6.6.2 HTML index we fetched omitted the `/plan` section (it still documents `/search/plans` and `/clone`). 6.7.3 lists `/plan` |
+| `bamboo_enable_plan`, `bamboo_disable_plan` | Works on the 6.7.3 index (`POST`/`DELETE /plan/{key}/enable`). Same path this server already called. A 404 comes back as a tool error |
+| `bamboo_clone_plan` | Works. `PUT /clone/{from}:{to}` is in the 6.6.2 index |
+| `bamboo_list_plan_branches`, `bamboo_get_plan_branch` | `GET /plan/{key}/branch` is in the 6.7.3 index and was not in the incomplete 6.6.2 `/plan` section. On 404 the tool falls back to `GET /search/branches?masterPlanKey=`, which 6.6.2 does document |
+| `bamboo_trigger_build`, `bamboo_stop_build` | Works. `POST /queue/{planKey}`, `DELETE /queue/{jobResultKey}` |
+| `bamboo_get_build_result`, `bamboo_get_latest_result`, `bamboo_list_build_results` | Works. Expands include `changes`, `jiraIssues`, `stages`, and `logEntries` (job results only) |
+| `bamboo_get_build_logs` | Works as a pointer. 6.6.x does not document a `logFiles` field. Each job includes `/download/{resultKey}/build_logs/{resultKey}.log` |
+| `bamboo_get_build_result_logs` | Works. Reads `expand=logEntries` (job results; `max-result` / `start-index` for limit and tail). If that collection is empty, downloads the `build_logs` file and applies the same limit or tail |
+| `bamboo_get_build_issues` | Works. `expand=jiraIssues,changes`. Resolved vs related is the Jira status (Resolved, Closed, Done, Fixed vs anything else). 6.6.x has no separate "fixed in this build" list |
+| `bamboo_get_build_queue` | Works. `GET /queue` |
+| `bamboo_get_deployment_queue` | Works via `GET /queue/deployment?expand=queuedDeployments` (6.6.2 and 6.7.3). `/deploy/queue` is not in those indexes. If both paths 404, the tool returns `available: false` instead of throwing |
+| Deployment project, result, and trigger tools | Works. `/deploy/project`, `/deploy/environment/{id}/results`, `/deploy/result/{id}?includeLogs`, and `POST /queue/deployment` are in the 6.6.2 index |
+
+Useful calls for day-to-day reading:
+
+- Projects, plans, branches: `bamboo_list_projects`, `bamboo_list_plans`, `bamboo_list_plan_branches`
+- Recent status: `bamboo_list_build_results` with `plan_key` and `max_results`, or `bamboo_get_latest_result`
+- Logs: `bamboo_get_build_result_logs` with `tail: true` and a small `max_log_lines` on a plan result key. It walks each job
+- Issues and commits: `bamboo_get_build_issues`
 
 ### Queue (2)
 
@@ -340,7 +398,8 @@ npm run test:coverage
 
 # Run locally
 BAMBOO_URL="https://bamboo.example.com" \
-BAMBOO_TOKEN="your-token" \
+BAMBOO_USERNAME="bamboo-reader" \
+BAMBOO_PASSWORD="set-a-password-here" \
 node dist/index.js
 ```
 
@@ -358,9 +417,9 @@ node dist/index.js
 <details>
 <summary><b>401 Unauthorized</b></summary>
 
-- Verify your `BAMBOO_TOKEN` is correct
-- Ensure the token hasn't expired
-- Check token permissions in Bamboo
+- On Bamboo 6.6.x, set `BAMBOO_USERNAME` and `BAMBOO_PASSWORD`. A personal access token cannot authenticate there
+- On Bamboo 6.10+, verify `BAMBOO_TOKEN`, or use basic auth if you prefer
+- The account needs permission to view the plan. Admin is not required for read tools
 
 </details>
 

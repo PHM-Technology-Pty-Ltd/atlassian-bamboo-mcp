@@ -111,7 +111,7 @@ export function registerBuildTools(server: McpServer, client: BambooClient): voi
 
   server.tool(
     'bamboo_get_build_logs',
-    'Get the build logs for a specific build. Returns log file URLs that can be accessed via browser.',
+    'List log file URLs and the Bamboo 6.6.x build_logs download URL for each job. To read log text, use bamboo_get_build_result_logs.',
     {
       build_key: z.string().describe('The build result key (e.g., "PROJ-PLAN-123")'),
       job_key: z.string().optional().describe('Specific job key to get logs for'),
@@ -128,16 +128,36 @@ export function registerBuildTools(server: McpServer, client: BambooClient): voi
 
   server.tool(
     'bamboo_get_build_result_logs',
-    'Get build result with actual log content. For plan builds, fetches logs from all jobs. For job builds, returns logs directly.',
+    'Read build log text job by job. On Bamboo 6.6.x this uses the result logEntries expand, then the /download/{job}/build_logs/{job}.log file. Use tail to keep the last lines of a large log.',
     {
-      build_key: z.string().describe('The build result key - can be plan level (e.g., "PROJ-PLAN-123") or job level (e.g., "PROJ-PLAN-JOB1-123")'),
-      max_log_lines: z.number().optional().describe('Maximum number of log lines per job (default: 1000)'),
+      build_key: z.string().describe('Plan result key (e.g. "PROJ-PLAN-123") or job result key (e.g. "PROJ-PLAN-JOB1-123")'),
+      job_key: z.string().optional().describe('Short job key (e.g. "JOB1") when build_key is a plan result and only one job is needed'),
+      max_log_lines: z.number().optional().describe('Maximum lines to return per job (default: 1000)'),
+      tail: z.boolean().optional().describe('When true, return the last max_log_lines instead of the first'),
     },
-    async ({ build_key, max_log_lines }) => {
+    async ({ build_key, job_key, max_log_lines, tail }) => {
       try {
         const result = await client.getBuildResultWithLogs(build_key, {
           maxLogLines: max_log_lines,
+          tail,
+          jobKey: job_key,
         });
+        return jsonResponse(result);
+      } catch (error) {
+        return formatError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'bamboo_get_build_issues',
+    'List Jira issues and commits for a build result. Uses the jiraIssues and changes expands from Bamboo 6.6.x. Resolved issues are those whose Jira status is Resolved, Closed, Done, or Fixed. Other linked issues are returned as related.',
+    {
+      build_key: z.string().describe('The build result key (e.g. "PROJ-PLAN-123")'),
+    },
+    async ({ build_key }) => {
+      try {
+        const result = await client.getBuildIssues(build_key);
         return jsonResponse(result);
       } catch (error) {
         return formatError(error);

@@ -44,7 +44,8 @@ async function main(): Promise<void> {
   process.on('SIGTERM', shutdown);
 }
 
-main().catch((error) => {
-  console.error('Fatal error:', error);
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : 'Fatal error';
+  console.error(`Fatal error: ${message}`);
   process.exit(1);
 });

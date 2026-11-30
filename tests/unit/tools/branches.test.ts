@@ -29,7 +29,7 @@ describe('branches tools', () => {
       const tool = mockServer.getTool('bamboo_list_plan_branches');
       expect(tool).toBeDefined();
       expect(tool?.name).toBe('bamboo_list_plan_branches');
-      expect(tool?.description).toBe('List all branches for a Bamboo build plan');
+      expect(tool?.description).toContain('List branches for a Bamboo build plan');
     });
 
     it('should list all branches for a plan', async () => {

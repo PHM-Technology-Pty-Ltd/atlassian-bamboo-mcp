@@ -6,7 +6,7 @@ import { formatError, jsonResponse } from './utils.js';
 export function registerBranchTools(server: McpServer, client: BambooClient): void {
   server.tool(
     'bamboo_list_plan_branches',
-    'List all branches for a Bamboo build plan',
+    'List branches for a Bamboo build plan. Uses /plan/{key}/branch, and on 404 falls back to /search/branches (documented on Bamboo 6.6.x).',
     {
       plan_key: z.string().describe('The plan key (e.g., "PROJ-PLAN")'),
       enabled_only: z.boolean().optional().describe('Only return enabled branches'),

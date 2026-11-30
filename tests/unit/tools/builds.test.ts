@@ -17,14 +17,15 @@ describe('registerBuildTools', () => {
       listBuildResults: vi.fn(),
       getBuildLogs: vi.fn(),
       getBuildResultWithLogs: vi.fn(),
+      getBuildIssues: vi.fn(),
     };
 
     registerBuildTools(mockServer as unknown as Parameters<typeof registerBuildTools>[0], mockClient as BambooClient);
   });
 
-  it('should register all 7 build tools', () => {
+  it('should register all 8 build tools', () => {
     const tools = mockServer.getRegisteredTools();
-    expect(tools.size).toBe(7);
+    expect(tools.size).toBe(8);
     expect(tools.has('bamboo_trigger_build')).toBe(true);
     expect(tools.has('bamboo_stop_build')).toBe(true);
     expect(tools.has('bamboo_get_build_result')).toBe(true);
@@ -32,6 +33,7 @@ describe('registerBuildTools', () => {
     expect(tools.has('bamboo_list_build_results')).toBe(true);
     expect(tools.has('bamboo_get_build_logs')).toBe(true);
     expect(tools.has('bamboo_get_build_result_logs')).toBe(true);
+    expect(tools.has('bamboo_get_build_issues')).toBe(true);
   });
 
   // ============================================================================
@@ -722,6 +724,8 @@ describe('registerBuildTools', () => {
 
       expect(mockClient.getBuildResultWithLogs).toHaveBeenCalledWith('PROJ-PLAN-JOB1-42', {
         maxLogLines: undefined,
+        tail: undefined,
+        jobKey: undefined,
       });
       expect(result).toEqual({
         content: [{ type: 'text', text: JSON.stringify(mockResult, null, 2) }],
@@ -749,6 +753,8 @@ describe('registerBuildTools', () => {
 
       expect(mockClient.getBuildResultWithLogs).toHaveBeenCalledWith('PROJ-PLAN-JOB1-42', {
         maxLogLines: 500,
+        tail: undefined,
+        jobKey: undefined,
       });
       expect(result).toEqual({
         content: [{ type: 'text', text: JSON.stringify(mockResult, null, 2) }],
@@ -795,6 +801,8 @@ describe('registerBuildTools', () => {
 
       expect(mockClient.getBuildResultWithLogs).toHaveBeenCalledWith('PROJ-PLAN-42', {
         maxLogLines: undefined,
+        tail: undefined,
+        jobKey: undefined,
       });
       expect(result).toEqual({
         content: [{ type: 'text', text: JSON.stringify(mockResult, null, 2) }],
@@ -846,6 +854,68 @@ describe('registerBuildTools', () => {
 
       expect(result).toEqual({
         content: [{ type: 'text', text: JSON.stringify(mockResult, null, 2) }],
+      });
+    });
+
+    it('should pass tail and job_key through to the client', async () => {
+      (mockClient.getBuildResultWithLogs as ReturnType<typeof vi.fn>).mockResolvedValue({
+        buildKey: 'PROJ-PLAN-42',
+        maxLogLines: 50,
+        tail: true,
+        jobs: [],
+      });
+
+      await mockServer.invokeTool('bamboo_get_build_result_logs', {
+        build_key: 'PROJ-PLAN-42',
+        job_key: 'JOB1',
+        max_log_lines: 50,
+        tail: true,
+      });
+
+      expect(mockClient.getBuildResultWithLogs).toHaveBeenCalledWith('PROJ-PLAN-42', {
+        maxLogLines: 50,
+        tail: true,
+        jobKey: 'JOB1',
+      });
+    });
+  });
+
+  describe('bamboo_get_build_issues', () => {
+    it('should return resolved issues, related issues, and changes', async () => {
+      const mockResult = {
+        buildKey: 'PROJ-PLAN-42',
+        issues: [
+          { key: 'ABC-1', summary: 'Fix login', status: 'Resolved' },
+          { key: 'ABC-2', summary: 'Follow-up', status: 'Open' },
+        ],
+        resolved: [{ key: 'ABC-1', summary: 'Fix login', status: 'Resolved' }],
+        related: [{ key: 'ABC-2', summary: 'Follow-up', status: 'Open' }],
+        changes: [{ changesetId: 'abc123', author: 'dev', comment: 'ABC-1 Fix login', files: ['src/Login.java'] }],
+      };
+      (mockClient.getBuildIssues as ReturnType<typeof vi.fn>).mockResolvedValue(mockResult);
+
+      const result = await mockServer.invokeTool('bamboo_get_build_issues', {
+        build_key: 'PROJ-PLAN-42',
+      });
+
+      expect(mockClient.getBuildIssues).toHaveBeenCalledWith('PROJ-PLAN-42');
+      expect(result).toEqual({
+        content: [{ type: 'text', text: JSON.stringify(mockResult, null, 2) }],
+      });
+    });
+
+    it('should handle errors from getBuildIssues', async () => {
+      (mockClient.getBuildIssues as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new Error('Build not found')
+      );
+
+      const result = await mockServer.invokeTool('bamboo_get_build_issues', {
+        build_key: 'MISSING-1',
+      });
+
+      expect(result).toEqual({
+        content: [{ type: 'text', text: 'Error: Build not found' }],
+        isError: true,
       });
     });
   });
