@@ -20,7 +20,11 @@ import { fetch as mockFetch } from 'undici';
 
 // Helper to create mock Response
 function createMockResponse(body: unknown, status = 200): Response {
-  const responseBody = body === null ? '' : JSON.stringify(body);
+  const responseBody = body === null
+    ? ''
+    : typeof body === 'string'
+      ? body
+      : JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -868,9 +872,13 @@ describe('BambooClient', () => {
       }));
 
       const result = await client.getBuildResultWithLogs('PROJ-PLAN1-JOB1-42') as {
-        logEntries: { logEntry: unknown[] }
+        jobs: Array<{ source: string; lines: unknown[]; totalLines: number; truncated: boolean }>;
       };
-      expect(result.logEntries.logEntry).toHaveLength(2);
+      expect(result.jobs).toHaveLength(1);
+      expect(result.jobs[0].source).toBe('logEntries');
+      expect(result.jobs[0].lines).toHaveLength(2);
+      expect(result.jobs[0].totalLines).toBe(50);
+      expect(result.jobs[0].truncated).toBe(true);
     });
 
     it('should get plan result with aggregated logs from all jobs', async () => {
@@ -925,13 +933,13 @@ describe('BambooClient', () => {
       }));
 
       const result = await client.getBuildResultWithLogs('PROJ-PLAN1-42') as {
-        isJobResult: boolean;
-        jobs: Array<{ jobKey: string }>;
-        totalLogEntries: number;
+        jobs: Array<{ jobKey: string; source: string; totalLines: number }>;
       };
-      expect(result.isJobResult).toBe(false);
       expect(result.jobs).toHaveLength(2);
-      expect(result.totalLogEntries).toBe(25);
+      expect(result.jobs[0].jobKey).toBe('PROJ-PLAN1-JOB1-42');
+      expect(result.jobs[0].source).toBe('logEntries');
+      expect(result.jobs[0].totalLines).toBe(10);
+      expect(result.jobs[1].totalLines).toBe(15);
     });
   });
 
@@ -995,16 +1003,41 @@ describe('BambooClient', () => {
 
       const result = await client.getDeploymentQueue() as { queuedDeployments: { size: number } };
       expect(result.queuedDeployments.size).toBe(1);
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining('/queue/deployment'),
+        expect.any(Object)
+      );
+    });
+
+    it('should fall back to /deploy/queue when /queue/deployment is missing', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse('Not Found', 404))
+        .mockResolvedValueOnce(createMockResponse({
+          queuedDeployments: { size: 1, queuedDeployment: [{ deploymentResultId: 9 }] },
+        }));
+
+      const result = await client.getDeploymentQueue() as { queuedDeployments: { size: number } };
+      expect(result.queuedDeployments.size).toBe(1);
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining('/deploy/queue'),
+        expect.any(Object)
+      );
     });
 
     it('should handle deployment queue not available (404)', async () => {
       const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
 
-      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse('Not Found', 404));
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse('Not Found', 404))
+        .mockResolvedValueOnce(createMockResponse('Not Found', 404));
 
       const result = await client.getDeploymentQueue() as { available: boolean; message: string };
       expect(result.available).toBe(false);
       expect(result.message).toContain('not available');
+      expect(result.message).toContain('/queue/deployment');
     });
   });
 
@@ -1317,11 +1350,23 @@ describe('BambooClient', () => {
       expect(() => createBambooClientFromEnv()).toThrow('BAMBOO_URL environment variable is required');
     });
 
-    it('should throw error when BAMBOO_TOKEN is missing', () => {
+    it('should throw error when neither basic auth nor a token is configured', () => {
       process.env.BAMBOO_URL = 'https://bamboo.test.com';
       delete process.env.BAMBOO_TOKEN;
+      delete process.env.BAMBOO_USERNAME;
+      delete process.env.BAMBOO_PASSWORD;
 
-      expect(() => createBambooClientFromEnv()).toThrow('BAMBOO_TOKEN environment variable is required');
+      expect(() => createBambooClientFromEnv()).toThrow('Bamboo authentication is not configured');
+    });
+
+    it('should throw when only one of username or password is set', () => {
+      process.env.BAMBOO_URL = 'https://bamboo.test.com';
+      delete process.env.BAMBOO_TOKEN;
+      process.env.BAMBOO_USERNAME = 'bamboo-reader';
+      delete process.env.BAMBOO_PASSWORD;
+
+      expect(() => createBambooClientFromEnv()).toThrow('BAMBOO_USERNAME and BAMBOO_PASSWORD must both be set');
+      expect(() => createBambooClientFromEnv()).not.toThrow('bamboo-reader');
     });
 
     it('should handle BAMBOO_PROXY as optional', () => {
@@ -1331,6 +1376,305 @@ describe('BambooClient', () => {
 
       const client = createBambooClientFromEnv();
       expect(client).toBeInstanceOf(BambooClient);
+    });
+
+    it('should prefer basic auth when username and password are set', async () => {
+      process.env.BAMBOO_URL = BASE_URL;
+      process.env.BAMBOO_TOKEN = 'token-should-not-be-sent';
+      process.env.BAMBOO_USERNAME = 'svc-reader';
+      process.env.BAMBOO_PASSWORD = 's3cret-pass';
+
+      const client = createBambooClientFromEnv();
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({ version: '6.6.3' }));
+      await client.getServerInfo();
+
+      const [, options] = (mockFetch as Mock).mock.calls[0] as [string, { headers: Record<string, string> }];
+      const [url] = (mockFetch as Mock).mock.calls[0] as [string];
+      expect(options.headers.Authorization.startsWith('Basic ')).toBe(true);
+      expect(options.headers.Authorization).not.toContain('token-should-not-be-sent');
+      expect(options.headers.Authorization).not.toContain('s3cret-pass');
+      expect(url).toContain('os_authType=basic');
+      expect(url).not.toContain('s3cret-pass');
+      expect(options.headers['X-Atlassian-Token']).toBeUndefined();
+    });
+  });
+
+  describe('basic auth, redaction, and Bamboo 6.6 behaviour', () => {
+    const username = 'svc-reader';
+    const password = 's3cret-pass';
+
+    function basicClient(): BambooClient {
+      return new BambooClient({
+        baseUrl: BASE_URL,
+        username,
+        password,
+        token: 'token-should-not-be-sent',
+      });
+    }
+
+    function headerBag(callIndex = 0): Record<string, string> {
+      const [, options] = (mockFetch as Mock).mock.calls[callIndex] as [string, { headers: Record<string, string> }];
+      return options.headers;
+    }
+
+    it('sends Basic auth and os_authType on GET, and X-Atlassian-Token on POST', async () => {
+      const client = basicClient();
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({ version: '6.6.3', buildNumber: '60607' }));
+      await client.getServerInfo();
+
+      const encoded = Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
+      expect(headerBag().Authorization).toBe(`Basic ${encoded}`);
+      expect(headerBag()['X-Atlassian-Token']).toBeUndefined();
+      expect((mockFetch as Mock).mock.calls[0][0]).toContain('os_authType=basic');
+
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({ buildResultKey: 'PROJ-PLAN-1' }));
+      await client.triggerBuild('PROJ-PLAN');
+      expect(headerBag(1)['X-Atlassian-Token']).toBe('no-check');
+      expect(headerBag(1).Authorization.startsWith('Basic ')).toBe(true);
+      expect(JSON.stringify((mockFetch as Mock).mock.calls[1][1])).not.toContain(password);
+    });
+
+    it('keeps bearer auth when only a token is configured', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'pat-token' });
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({ version: '9.2.1' }));
+      await client.getServerInfo();
+      expect(headerBag().Authorization).toBe('Bearer pat-token');
+      expect(headerBag()['X-Atlassian-Token']).toBeUndefined();
+      expect((mockFetch as Mock).mock.calls[0][0]).not.toContain('os_authType');
+    });
+
+    it('replays Set-Cookie on the next request and does not put the cookie in errors', async () => {
+      const client = basicClient();
+      (mockFetch as Mock).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {
+          get: () => null,
+          getSetCookie: () => ['JSESSIONID=session-value; Path=/; HttpOnly'],
+        },
+        text: vi.fn().mockResolvedValue(JSON.stringify({ version: '6.6.3' })),
+      });
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({ state: 'RUNNING' }));
+
+      await client.getServerInfo();
+      await client.healthCheck();
+
+      expect(headerBag(1).Cookie).toBe('JSESSIONID=session-value');
+    });
+
+    it('redacts credentials from error bodies', async () => {
+      const client = basicClient();
+      const encoded = Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse(
+        `login failed for ${username} password ${password} Authorization: Basic ${encoded}`,
+        401
+      ));
+
+      try {
+        await client.getServerInfo();
+        throw new Error('expected auth failure');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        expect(message).toContain('Bamboo API error (401)');
+        expect(message).not.toContain(password);
+        expect(message).not.toContain(username);
+        expect(message).not.toContain(encoded);
+        expect(message).toContain('[REDACTED]');
+      }
+    });
+
+    it('does not echo a password that appears in an HTML login page', async () => {
+      const client = basicClient();
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse(
+        `<html><body>login ${password}</body></html>`,
+        401
+      ));
+
+      try {
+        await client.getServerInfo();
+        throw new Error('expected auth failure');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        expect(message).not.toContain(password);
+        expect(message).toContain('HTML page');
+      }
+    });
+
+    it('fails clearly when Bamboo redirects to the login page', async () => {
+      const client = basicClient();
+      (mockFetch as Mock).mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: {
+          get: (name: string) => name.toLowerCase() === 'location' ? '/userlogin.action?os_destination=%2Frest' : null,
+          getSetCookie: () => [],
+        },
+        text: vi.fn().mockResolvedValue(''),
+      });
+
+      try {
+        await client.getServerInfo();
+        throw new Error('expected login redirect');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        expect(message).toContain('login page');
+        expect(message).not.toContain(password);
+        expect(message).not.toContain(username);
+      }
+    });
+
+    it('falls back to search/branches when the plan branch resource is missing', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse('Not Found', 404))
+        .mockResolvedValueOnce(createMockResponse({
+          searchResults: [{ key: 'PROJ-PLAN1', name: 'feature/auth' }],
+        }));
+
+      const result = await client.listPlanBranches('PROJ-PLAN') as { source: string; message: string };
+      expect(result.source).toBe('search/branches');
+      expect(result.message).toContain('404');
+      expect((mockFetch as Mock).mock.calls[1][0]).toContain('/search/branches');
+      expect((mockFetch as Mock).mock.calls[1][0]).toContain('masterPlanKey=PROJ-PLAN');
+    });
+
+    it('tails logEntries using start-index on a 6.6-shaped job result', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse({
+          key: 'PROJ-PLAN-JOB1-42',
+          buildState: 'Failed',
+          logEntries: {
+            size: 10,
+            logEntry: [{ unstyledLog: 'probe', formattedDate: 't0' }],
+          },
+        }))
+        .mockResolvedValueOnce(createMockResponse({
+          key: 'PROJ-PLAN-JOB1-42',
+          logEntries: {
+            size: 10,
+            logEntry: [
+              { unstyledLog: 'line-8', formattedDate: 't8' },
+              { unstyledLog: 'line-9', formattedDate: 't9' },
+            ],
+          },
+        }));
+
+      const result = await client.getBuildResultWithLogs('PROJ-PLAN-JOB1-42', {
+        maxLogLines: 2,
+        tail: true,
+      });
+
+      expect((mockFetch as Mock).mock.calls[1][0]).toContain('start-index=8');
+      expect((mockFetch as Mock).mock.calls[1][0]).toContain('max-result=2');
+      expect(result.tail).toBe(true);
+      expect(result.jobs[0].source).toBe('logEntries');
+      expect(result.jobs[0].lines.map((line) => line.log)).toEqual(['line-8', 'line-9']);
+      expect(result.jobs[0].truncated).toBe(true);
+      expect(result.jobs[0].totalLines).toBe(10);
+    });
+
+    it('downloads build_logs and applies a line limit when logEntries is empty', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse({
+          key: 'PROJ-PLAN-JOB1-42',
+          buildState: 'Failed',
+          logEntries: { size: 0, logEntry: [] },
+        }))
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => null, getSetCookie: () => [] },
+          text: vi.fn().mockResolvedValue('alpha\nbeta\ngamma\ndelta\n'),
+        });
+
+      const result = await client.getBuildResultWithLogs('PROJ-PLAN-JOB1-42', { maxLogLines: 2 });
+      expect((mockFetch as Mock).mock.calls[1][0]).toContain(
+        '/download/PROJ-PLAN-JOB1-42/build_logs/PROJ-PLAN-JOB1-42.log'
+      );
+      expect(result.jobs[0].source).toBe('download');
+      expect(result.jobs[0].lines.map((line) => line.log)).toEqual(['alpha', 'beta']);
+      expect(result.jobs[0].totalLines).toBe(4);
+      expect(result.jobs[0].truncated).toBe(true);
+    });
+
+    it('does not return an HTML login page as log lines', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+      (mockFetch as Mock)
+        .mockResolvedValueOnce(createMockResponse({
+          key: 'PROJ-PLAN-JOB1-42',
+          logEntries: { size: 0, logEntry: [] },
+        }))
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => null, getSetCookie: () => [] },
+          text: vi.fn().mockResolvedValue(`<html><body>${password}</body></html>`),
+        });
+
+      const result = await client.getBuildResultWithLogs('PROJ-PLAN-JOB1-42', { maxLogLines: 20 });
+      expect(result.jobs[0].source).toBe('none');
+      expect(result.jobs[0].lines).toEqual([]);
+      expect(result.jobs[0].message).toContain('HTML page');
+      expect(JSON.stringify(result)).not.toContain(password);
+    });
+
+    it('summarizes 6.6 jiraIssues and changes, including a single issue object', async () => {
+      const client = new BambooClient({ baseUrl: BASE_URL, token: 'test-token' });
+      (mockFetch as Mock).mockResolvedValueOnce(createMockResponse({
+        key: 'PROJ-PLAN-42',
+        jiraIssues: {
+          size: 2,
+          'start-index': 0,
+          'max-result': 2,
+          issue: [
+            {
+              key: 'ABC-1',
+              summary: 'Fix login',
+              status: 'Resolved',
+              issueType: 'Bug',
+              url: { href: 'https://jira.example.com/browse/ABC-1', rel: 'self' },
+            },
+            {
+              key: 'ABC-2',
+              summary: 'Related work',
+              status: 'Open',
+              issueType: 'Task',
+              url: { href: 'https://jira.example.com/browse/ABC-2', rel: 'self' },
+            },
+          ],
+        },
+        changes: {
+          size: 1,
+          change: {
+            changesetId: 'abc123',
+            author: 'dev',
+            comment: 'ABC-1 Fix login',
+            date: '2018-08-14T07:27:05.300Z',
+            files: {
+              size: 1,
+              file: { name: 'src/Login.java', revision: 'abc123' },
+            },
+          },
+        },
+      }));
+
+      const result = await client.getBuildIssues('PROJ-PLAN-42');
+      expect((mockFetch as Mock).mock.calls[0][0]).toContain('expand=jiraIssues,changes');
+      expect(result.resolved.map((issue) => issue.key)).toEqual(['ABC-1']);
+      expect(result.related.map((issue) => issue.key)).toEqual(['ABC-2']);
+      expect(result.resolved[0].url).toBe('https://jira.example.com/browse/ABC-1');
+      expect(result.changes).toEqual([
+        {
+          changesetId: 'abc123',
+          author: 'dev',
+          date: '2018-08-14T07:27:05.300Z',
+          comment: 'ABC-1 Fix login',
+          files: ['src/Login.java'],
+        },
+      ]);
+      expect(JSON.stringify(result)).not.toContain(password);
     });
   });
 });

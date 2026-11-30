@@ -239,9 +239,14 @@ export interface BambooTriggerResponse {
   triggerReason?: string;
 }
 
-// Client configuration
+// Client configuration.
+// Provide username and password for Bamboo Server before 6.10 (HTTP basic auth).
+// Provide token for Bamboo 6.10+ personal access tokens.
+// When both are set, basic auth is used.
 export interface BambooClientConfig {
   baseUrl: string;
-  token: string;
+  token?: string;
+  username?: string;
+  password?: string;
   proxyUrl?: string;
 }
